@@ -5,6 +5,7 @@ Keys are passed in for each run. They are never written to disk, logged or cache
 
 import logging
 import threading
+import time
 from collections.abc import Callable
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -25,6 +26,7 @@ MODELS = {
     },
 }
 FREE_MODEL = "gemini-3.5-flash-lite"  # does every job in a free run
+FREE_RETRY_DELAYS = (5, 20)  # seconds to wait when the free service is briefly busy
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
 MAX_OUTPUT_TOKENS = 16_000
 TEST_COUNT = 10
@@ -167,8 +169,23 @@ class FreeClient:
         self.requests = 0
         self._lock = threading.Lock()
         self._wait_turn = wait_turn
-        # Retries are off so that every request is counted against the free limits.
+        # The library's own retries are off, so that every request is counted against the free limits.
         self._client = openai.OpenAI(api_key=key, base_url=GEMINI_URL, timeout=120, max_retries=0)
+
+    def _send(self, **request):
+        """Send one request, trying again if the service is busy."""
+        for delay in (*FREE_RETRY_DELAYS, None):
+            self._wait_turn()
+            with self._lock:
+                self.requests += 1
+            try:
+                return self._client.chat.completions.create(**request)
+            except (openai.RateLimitError, openai.InternalServerError, openai.APIConnectionError) as error:
+                if delay is None:
+                    raise
+                status = getattr(error, "status_code", None)
+                logging.getLogger(__name__).info("Free service busy (status %s), retrying", status)
+                time.sleep(delay)
 
     def ask(self, role: str, system: str, prompt: str, schema=None):
         options = {}
@@ -177,11 +194,8 @@ class FreeClient:
                 "type": "json_schema",
                 "json_schema": {"name": schema.__name__, "schema": strict_schema(schema), "strict": True},
             }
-        self._wait_turn()
-        with self._lock:
-            self.requests += 1
         try:
-            reply = self._client.chat.completions.create(
+            reply = self._send(
                 model=FREE_MODEL,
                 messages=[{"role": "system", "content": system}, {"role": "user", "content": prompt}],
                 reasoning_effort="low",
