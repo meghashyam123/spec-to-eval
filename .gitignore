@@ -1,0 +1,13 @@
+# Never commit keys
+.env
+.streamlit/secrets.toml
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+venv/
+
+# System
+.DS_Store
