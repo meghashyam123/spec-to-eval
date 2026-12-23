@@ -7,6 +7,7 @@ import pytest
 import streamlit as st
 from streamlit.testing.v1 import AppTest
 
+import allowance
 import llm
 from decision import launch_checks
 from demo_data import DEMO_EVAL, DEMO_PRD, DEMO_RETEST
@@ -264,3 +265,13 @@ def test_free_runs_are_off_where_google_does_not_allow_them(monkeypatch, zone):
     assert not app.checkbox and not any("Free runs left" in m.value for m in app.markdown)
     button(app, "Generate PRD").click().run()
     assert "needs an API key" in app.error[0].value
+
+
+def test_publishing_new_code_replaces_the_old_counter(free, monkeypatch):
+    class Updated(allowance.Allowance):
+        def left(self, visitor):
+            return 3
+
+    monkeypatch.setattr(allowance, "Allowance", Updated)
+    free.run()
+    assert "3 of 5" in shown_left(free)

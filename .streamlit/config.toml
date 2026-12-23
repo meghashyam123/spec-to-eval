@@ -11,3 +11,7 @@ gatherUsageStats = false
 [runner]
 # Without this, Streamlit prints the value of any stray expression onto the page.
 magicEnabled = false
+
+[client]
+# Visitors see a short error message, not code. Full details stay in the app's log.
+showErrorDetails = "none"

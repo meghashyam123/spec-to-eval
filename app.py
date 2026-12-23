@@ -59,8 +59,12 @@ VISITOR_COOKIE = "spec_to_eval_visitor"
 
 
 @st.cache_resource
-def get_allowance() -> Allowance:
-    """One shared counter for everyone using the app."""
+def get_allowance(code_version: int) -> Allowance:
+    """One shared counter for everyone using the app.
+
+    Streamlit keeps this object when new code is published. `code_version` changes when the class
+    does, so an update never leaves an outdated counter behind.
+    """
     return Allowance()
 
 
@@ -82,7 +86,7 @@ def visitor_id() -> str:
     return state.visitor
 
 
-allowance, visitor = get_allowance(), visitor_id()
+allowance, visitor = get_allowance(id(Allowance)), visitor_id()
 owner_key = free_runs_key() if allowed_in(st.context.timezone) else ""
 
 
