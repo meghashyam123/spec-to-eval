@@ -1,7 +1,10 @@
-"""Live AI Mode: calls OpenAI or Anthropic with the visitor's own key.
+"""Live AI Mode: calls OpenAI or Anthropic with the visitor's key, or the owner's key for free runs.
 
-The key is passed in on each call. It is never written to disk, logged or cached.
+Keys are passed in for each run. They are never written to disk, logged or cached.
 """
+
+import logging
+import threading
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -21,6 +24,8 @@ MODELS = {
     },
 }
 MAX_OUTPUT_TOKENS = 16_000
+# Free runs use the light model for every job, with tighter limits, so one run costs a few cents at most.
+FREE_MAX_OUTPUT_TOKENS = {"strong": 8_000, "light": 3_000}
 TEST_COUNT = 10
 DECLINED = "[The model declined to answer this message.]"
 
@@ -67,66 +72,132 @@ def _explain(error: Exception, provider: str) -> LiveError:
 
 
 class LiveClient:
-    def __init__(self, key: str):
+    """One visitor's run. `spent` adds up what the run has cost so far, in dollars."""
+
+    def __init__(self, key: str, free: bool = False, visitor: str = ""):
         self.provider = detect_provider(key)
+        self.free = free
+        self.visitor = visitor
+        self.spent = 0.0
+        self._lock = threading.Lock()
         sdk_client = openai.OpenAI if self.provider == "OpenAI" else anthropic.Anthropic
-        try:
-            self._client = sdk_client(api_key=key.strip(), timeout=120, max_retries=3)
-        except (openai.OpenAIError, anthropic.AnthropicError) as error:
-            raise _explain(error, self.provider) from None
+        self._client = sdk_client(api_key=key.strip(), timeout=120, max_retries=3)
 
     def ask(self, role: str, system: str, prompt: str, schema=None):
-        """Returns (answer, cost in dollars). The answer is a `schema` object, or text if none."""
-        model, input_price, output_price = MODELS[self.provider][role]
+        """Returns a `schema` object, or text if no schema is given."""
         call = self._ask_openai if self.provider == "OpenAI" else self._ask_anthropic
         try:
-            answer, usage = call(model, system, prompt, schema)
+            return call(role, system, prompt, schema)
         except (openai.OpenAIError, anthropic.AnthropicError, ValidationError, ValueError) as error:
-            raise _explain(error, self.provider) from None
-        cost = (usage.input_tokens * input_price + usage.output_tokens * output_price) / 1_000_000
-        return answer, cost
+            raise self._explain(error) from None
 
-    def _ask_openai(self, model, system, prompt, schema):
+    def _model(self, role: str) -> str:
+        return MODELS[self.provider]["light" if self.free else role][0]
+
+    def _limit(self, role: str) -> int:
+        return FREE_MAX_OUTPUT_TOKENS[role] if self.free else MAX_OUTPUT_TOKENS
+
+    def _count(self, role: str, usage) -> None:
+        _, input_price, output_price = MODELS[self.provider]["light" if self.free else role]
+        with self._lock:
+            self.spent += (usage.input_tokens * input_price + usage.output_tokens * output_price) / 1_000_000
+
+    def _explain(self, error: Exception) -> LiveError:
+        sdk = openai if self.provider == "OpenAI" else anthropic
+        if self.free and isinstance(error, (sdk.APIStatusError, sdk.APIConnectionError)):
+            # The visitor can't fix the owner's account, so tell the owner in the app's log instead.
+            logging.getLogger(__name__).warning(
+                "Free run failed: %s (status %s)", type(error).__name__, getattr(error, "status_code", None)
+            )
+            return LiveError(
+                "Free runs aren't available right now. Try again later, paste your own API key in the "
+                "sidebar, or turn on Demo Mode."
+            )
+        return _explain(error, self.provider)
+
+    def _ask_openai(self, role, system, prompt, schema):
         options = dict(
-            model=model,
+            model=self._model(role),
             instructions=system,
             input=prompt,
             reasoning={"effort": "low"},
-            max_output_tokens=MAX_OUTPUT_TOKENS,
+            max_output_tokens=self._limit(role),
             store=False,
         )
+        if self.free:
+            # Lets OpenAI act on one abusive visitor rather than on the owner's whole account.
+            options["safety_identifier"] = self.visitor
         if schema is None:
             reply = self._client.responses.create(**options)
-            return reply.output_text.strip() or DECLINED, reply.usage
-        reply = self._client.responses.parse(text_format=schema, **options)
-        if reply.output_parsed is None:
+        else:
+            # The reply is checked below, after its cost is counted.
+            reply = self._client.responses.create(
+                text={
+                    "format": {
+                        "type": "json_schema",
+                        "name": schema.__name__,
+                        "schema": strict_schema(schema),
+                        "strict": True,
+                    }
+                },
+                **options,
+            )
+        self._count(role, reply.usage)
+        if reply.status != "completed":
+            raise ValueError("incomplete reply")
+        text = reply.output_text.strip()
+        if schema is None:
+            return text or DECLINED
+        if not text:
             raise LiveError("OpenAI declined this request. Try rewording the product idea.")
-        return reply.output_parsed, reply.usage
+        return schema.model_validate_json(text)
 
-    def _ask_anthropic(self, model, system, prompt, schema):
+    def _ask_anthropic(self, role, system, prompt, schema):
         options = dict(
-            model=model,
+            model=self._model(role),
             system=system,
             messages=[{"role": "user", "content": prompt}],
-            max_tokens=MAX_OUTPUT_TOKENS,
+            max_tokens=self._limit(role),
             output_config={"effort": "low"},
         )
-        if schema is None:
+        if self.free:
+            options["metadata"] = {"user_id": self.visitor}
+        if schema is not None:
+            options["output_config"]["format"] = {"type": "json_schema", "schema": strict_schema(schema)}
+        if schema is not None and not self.free:
+            # If a safety filter declines, Anthropic retries on a fallback model.
+            reply = self._client.beta.messages.create(
+                betas=["server-side-fallback-2026-07-01"], fallbacks="default", **options
+            )
+        else:
             reply = self._client.messages.create(**options)
-            text = "".join(b.text for b in reply.content if b.type == "text").strip()
-            return text or DECLINED, reply.usage
-        # If a safety filter declines, Anthropic retries on a fallback model.
-        reply = self._client.beta.messages.parse(
-            output_format=schema,
-            betas=["server-side-fallback-2026-07-01"],
-            fallbacks="default",
-            **options,
-        )
+        self._count(role, reply.usage)
+        text = "".join(b.text for b in reply.content if b.type == "text").strip()
         if reply.stop_reason == "refusal":
+            if schema is None:
+                return DECLINED
             raise LiveError("Anthropic declined this request. Try rewording the product idea.")
-        if reply.stop_reason != "end_turn" or reply.parsed_output is None:
-            raise ValueError("incomplete structured output")
-        return reply.parsed_output, reply.usage
+        if reply.stop_reason != "end_turn":
+            raise ValueError("incomplete reply")
+        return schema.model_validate_json(text) if schema else text or DECLINED
+
+
+def strict_schema(model) -> dict:
+    """The JSON schema both providers need: every object closed, with all fields required."""
+
+    def close(node):
+        if isinstance(node, dict):
+            if node.get("type") == "object":
+                node["additionalProperties"] = False
+                node["required"] = list(node["properties"])
+            for value in node.values():
+                close(value)
+        elif isinstance(node, list):
+            for value in node:
+                close(value)
+        return node
+
+    return close(model.model_json_schema())
 
 
 PRD_SYSTEM = """You are a senior product manager writing a PRD for an AI feature.
@@ -167,18 +238,16 @@ def build_spec(idea: str, industry: str, prd: PRD | None, added_rules: str = "")
     return spec
 
 
-def generate_prd(client: LiveClient, idea: str, industry: str) -> tuple[PRD, float]:
+def generate_prd(client: LiveClient, idea: str, industry: str) -> PRD:
     return client.ask("strong", PRD_SYSTEM, build_spec(idea, industry, None), PRD)
 
 
-def _run_case(client: LiveClient, spec: str, number: int, case: TestCase) -> tuple[EvalRow, float]:
+def _run_case(client: LiveClient, spec: str, number: int, case: TestCase) -> EvalRow:
     row = dict(test_id=f"T-{number:02d}", **case.model_dump())
-    cost = 0.0
     response = ""
     try:
-        response, spent = client.ask("light", ASSISTANT_SYSTEM.format(spec=spec), case.user_prompt)
-        cost += spent
-        verdict, spent = client.ask(
+        response = client.ask("light", ASSISTANT_SYSTEM.format(spec=spec), case.user_prompt)
+        verdict = client.ask(
             "strong",
             JUDGE_SYSTEM,
             f"<spec>\n{spec}\n</spec>\n\n<user_message>\n{case.user_prompt}\n</user_message>\n\n"
@@ -186,11 +255,8 @@ def _run_case(client: LiveClient, spec: str, number: int, case: TestCase) -> tup
             f"<response>\n{response}\n</response>",
             Verdict,
         )
-        cost += spent
     except LiveError as error:
-        return EvalRow(
-            **row, response=response, score="Error", hallucinated=False, reasoning=str(error)
-        ), cost
+        return EvalRow(**row, response=response, score="Error", hallucinated=False, reasoning=str(error))
     # A made-up claim is always a failure, even if the judge was lenient about it.
     passed = verdict.passed and not verdict.hallucinated
     return EvalRow(
@@ -199,31 +265,31 @@ def _run_case(client: LiveClient, spec: str, number: int, case: TestCase) -> tup
         score="Pass" if passed else "Fail",
         hallucinated=verdict.hallucinated,
         reasoning=verdict.reasoning,
-    ), cost
+    )
 
 
-def write_tests(client: LiveClient, spec: str) -> tuple[list[TestCase], float]:
-    suite, cost = client.ask("strong", SUITE_SYSTEM, f"<spec>\n{spec}\n</spec>", TestSuite)
+def write_tests(client: LiveClient, spec: str) -> list[TestCase]:
+    suite = client.ask("strong", SUITE_SYSTEM, f"<spec>\n{spec}\n</spec>", TestSuite)
     if not suite.cases:
         raise LiveError("The AI didn't return any test cases. Try again.")
-    return suite.cases[:TEST_COUNT], cost
+    return suite.cases[:TEST_COUNT]
 
 
-def run_tests(client: LiveClient, spec: str, cases: list[TestCase], on_progress=lambda done, total: None):
-    """Send each test to the light model and judge each reply. Returns (rows, cost)."""
+def run_tests(
+    client: LiveClient, spec: str, cases: list[TestCase], on_progress=lambda done, total: None
+) -> list[EvalRow]:
+    """Send each test to the light model and judge each reply."""
     on_progress(0, len(cases))
-    rows, cost = [], 0.0
+    rows = []
     with ThreadPoolExecutor(max_workers=4) as pool:
         jobs = [pool.submit(_run_case, client, spec, i, c) for i, c in enumerate(cases, 1)]
         for done, job in enumerate(as_completed(jobs), 1):
-            row, spent = job.result()
-            rows.append(row)
-            cost += spent
+            rows.append(job.result())
             on_progress(done, len(cases))
     rows.sort(key=lambda r: r.test_id)
     if all(r.score == "Error" for r in rows):
         raise LiveError(rows[0].reasoning)
-    return rows, cost
+    return rows
 
 
 def cases_from(rows: list[EvalRow]) -> list[TestCase]:

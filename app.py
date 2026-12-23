@@ -1,6 +1,9 @@
 """Spec-to-Eval: turn a rough AI feature idea into a PRD, an adversarial eval and a launch decision."""
 
+import uuid
+from contextlib import contextmanager
 from dataclasses import replace
+from datetime import datetime, timezone
 from pathlib import Path
 
 import altair as alt
@@ -9,6 +12,7 @@ import streamlit as st
 
 import economics as econ
 import llm
+from allowance import FREE_RUNS, Allowance, NoFreeRuns
 from decision import launch_checks
 from demo_data import DEMO_EVAL, DEMO_IDEA, DEMO_INDUSTRY, DEMO_PRD, DEMO_RETEST, DEMO_RULES
 from models import summarize
@@ -48,6 +52,38 @@ def csv_safe(value):
     return "'" + value if isinstance(value, str) and value[:1] in "=+-@" else value
 
 
+# ---------- Free runs ----------
+
+VISITOR_COOKIE = "spec_to_eval_visitor"
+
+
+@st.cache_resource
+def get_allowance() -> Allowance:
+    """One shared counter for everyone using the app."""
+    return Allowance()
+
+
+def free_runs_key() -> str:
+    """The owner's API key from Streamlit's private settings, or nothing if it isn't set."""
+    try:
+        return st.secrets.get("FREE_RUNS_API_KEY", "").strip()
+    except FileNotFoundError:
+        return ""
+
+
+def visitor_id() -> str:
+    """A random ID kept in a cookie, so refreshing the page doesn't reset the free runs."""
+    if "visitor" not in state:
+        try:
+            state.visitor = str(uuid.UUID(st.context.cookies.get(VISITOR_COOKIE, "")))
+        except ValueError:
+            state.visitor = str(uuid.uuid4())
+    return state.visitor
+
+
+allowance, owner_key, visitor = get_allowance(), free_runs_key(), visitor_id()
+
+
 # ---------- Sidebar ----------
 
 with st.sidebar:
@@ -58,14 +94,21 @@ with st.sidebar:
         help="On: pre-written sample results, no key needed. Off: real AI calls using your own key.",
     )
     api_key = ""
+    quota_area = None
     if demo:
-        st.caption("Showing a pre-written sample. No API key needed. Turn this off to test your own idea.")
+        offer = f" You get {FREE_RUNS} free runs, no API key needed." if owner_key else ""
+        st.caption(f"Showing a pre-written sample. Turn this off to test your own idea.{offer}")
     else:
-        api_key = st.text_input("OpenAI or Anthropic API Key", type="password", placeholder="sk-...")
+        st.markdown("**Live AI Mode is on**")
+        if owner_key:
+            quota_area = st.empty()  # filled in last, so it counts the run that just finished
+        api_key = st.text_input("OpenAI or Anthropic API Key", type="password", placeholder="sk-...").strip()
         st.caption(
-            "**Live AI Mode is on.** Your key stays in memory for this visit only and is never saved. It is sent only to "
+            ("Optional. With your own key, runs are unlimited and a stronger model writes and judges. " if owner_key else "")
+            + "Your key stays in memory for this visit only and is never saved. It is sent only to "
             "the provider it belongs to, which bills you for usage."
         )
+        st.caption("Your idea is sent to an AI provider, so leave out confidential details.")
     st.button("Load Fintech Refund Assistant Example", on_click=load_example, width="stretch")
 
 st.title("Spec-to-Eval")
@@ -90,14 +133,40 @@ def demo_notice():
     if (state.idea.strip(), state.industry) != (DEMO_IDEA, DEMO_INDUSTRY):
         st.info(
             "Demo Mode always shows the Fintech Refund Assistant sample. "
-            "To run your own idea, turn off Demo Mode in the sidebar and add an API key."
+            "To run your own idea, turn off Demo Mode in the sidebar."
         )
 
 
-def check_ready() -> llm.LiveClient:
+@contextmanager
+def live_run():
+    """Gives a client for one run: the visitor's own key if there is one, otherwise a free run."""
     if not state.idea.strip():
         raise llm.LiveError("Describe your product idea in Tab 1 first.")
-    return llm.LiveClient(api_key)
+    if api_key or not owner_key:
+        yield llm.LiveClient(api_key)
+        return
+    client = llm.LiveClient(owner_key, free=True, visitor=visitor)
+    try:
+        allowance.start(visitor, datetime.now(timezone.utc).date())
+    except NoFreeRuns as error:
+        raise llm.LiveError(str(error)) from None
+    try:
+        yield client
+    finally:
+        allowance.finish(visitor, client.spent)
+
+
+def run_note(client) -> str:
+    if client.free:
+        return "This was a free run. A lightweight model did every job, including the judging."
+    return f"This run cost about ${client.spent:.3f} on your key."
+
+
+START_HINT = (
+    "Describe your idea in Tab 1, then {action}."
+    if owner_key
+    else "Describe your idea in Tab 1, add your API key in the sidebar, then {action}."
+)
 
 
 # ---------- Tab 1 ----------
@@ -135,10 +204,9 @@ with spec_tab:
         st.toast(DEMO_CLICK)
     elif clicked:
         try:
-            client = check_ready()
-            with st.spinner("Writing your PRD. This can take up to a minute."):
-                prd, cost = llm.generate_prd(client, *current_input)
-            state.live_prd = {"prd": prd, "cost": cost, "input": current_input}
+            with live_run() as client, st.spinner("Writing your PRD. This can take up to a minute."):
+                prd = llm.generate_prd(client, *current_input)
+            state.live_prd = {"prd": prd, "note": run_note(client), "input": current_input}
         except llm.LiveError as error:
             st.error(md(str(error)))
 
@@ -150,11 +218,11 @@ with spec_tab:
         saved = state.live_prd
         if saved["input"] != current_input:
             st.warning("The idea or industry has changed since this PRD was written. Generate again to update it.")
-        st.caption(md(f"Written by AI. This run cost about ${saved['cost']:.3f} on your key."))
+        st.caption(md(f"Written by AI. {saved['note']}"))
         retest = state.get("live_retest")
         show_prd(saved["prd"], retest["rules"] if retest and retest["input"] == saved["input"] else "")
     else:
-        st.info("Describe your idea, add your API key in the sidebar, then select Generate PRD.")
+        st.info(START_HINT.format(action="select Generate PRD"))
 
 
 # ---------- Tab 2 ----------
@@ -277,11 +345,11 @@ def set_demo_fixed(fixed):
 
 def run_with_progress(client, spec, cases):
     bar = st.progress(0.0, "Running tests")
-    rows, cost = llm.run_tests(
+    rows = llm.run_tests(
         client, spec, cases, lambda done, total: bar.progress(done / total, f"Tested and judged {done} of {total}")
     )
     bar.empty()
-    return rows, cost
+    return rows
 
 
 rows, required = None, DEFAULT_PASS_RATE  # the latest results, used by the launch decision
@@ -296,18 +364,18 @@ with eval_tab:
         st.toast(DEMO_CLICK)
     elif clicked:
         try:
-            client = check_ready()
             saved = state.get("live_prd")
             prd = saved["prd"] if saved and saved["input"] == current_input else None
             # Rules only carry over while the visitor is still working on the same idea.
             last = state.get("live_retest")
             rules = last["rules"] if last and last["input"] == current_input else ""
-            with st.spinner("Writing test cases. A full run can take a few minutes."):
-                spec = llm.build_spec(*current_input, prd, rules)
-                cases, write_cost = llm.write_tests(client, spec)
-            new_rows, cost = run_with_progress(client, spec, cases)
+            spec = llm.build_spec(*current_input, prd, rules)
+            with live_run() as client:
+                with st.spinner("Writing test cases. A full run can take a few minutes."):
+                    cases = llm.write_tests(client, spec)
+                new_rows = run_with_progress(client, spec, cases)
             state.live_eval = {
-                "rows": new_rows, "cost": cost + write_cost, "input": current_input, "prd": prd, "rules": rules,
+                "rows": new_rows, "note": run_note(client), "input": current_input, "prd": prd, "rules": rules,
             }
             state.pop("live_retest", None)
             st.rerun()
@@ -341,7 +409,7 @@ with eval_tab:
             st.warning("The idea or industry has changed since this eval ran. Run it again to update it.")
         else:
             rows = latest["rows"]
-        st.caption(md(f"Real AI responses. This run cost about ${latest['cost']:.3f} on your key."))
+        st.caption(md(f"Real AI responses. {latest['note']}"))
         show_scores(latest["rows"], saved["rows"] if retest else None)
 
         st.subheader("Fix and retest")
@@ -355,12 +423,14 @@ with eval_tab:
         ).strip()
         if st.button("Retest with these rules", type="primary", disabled=stale):
             try:
-                client = check_ready()
                 if new_rules == latest["rules"]:
                     raise llm.LiveError("Add or change a rule first, so there is something new to test.")
                 spec = llm.build_spec(*saved["input"], saved["prd"], new_rules)
-                new_rows, cost = run_with_progress(client, spec, llm.cases_from(saved["rows"]))
-                state.live_retest = {"rows": new_rows, "cost": cost, "input": saved["input"], "rules": new_rules}
+                with live_run() as client:
+                    new_rows = run_with_progress(client, spec, llm.cases_from(saved["rows"]))
+                state.live_retest = {
+                    "rows": new_rows, "note": run_note(client), "input": saved["input"], "rules": new_rules,
+                }
                 st.rerun()
             except llm.LiveError as error:
                 st.error(md(str(error)))
@@ -372,7 +442,7 @@ with eval_tab:
         )
         show_tests(latest["rows"])
     else:
-        st.info("Describe your idea in Tab 1 and add your API key in the sidebar, then run the eval here.")
+        st.info(START_HINT.format(action="run the eval here"))
 
 
 # ---------- Tab 3 ----------
@@ -609,3 +679,21 @@ with decision_area:
                     "**Next step:** pilot with a few customers and keep testing. Ten tests can't prove it's safe for everyone."
                 )
             )
+
+
+# ---------- Free runs left ----------
+
+if quota_area:
+    with quota_area.container():
+        if api_key:
+            st.caption("Using your own key, so free runs aren't used.")
+        else:
+            st.markdown(f"**Free runs left: {allowance.left(visitor)} of {FREE_RUNS}**")
+            st.caption("Each PRD, eval or retest uses one. A cookie keeps count.")
+
+if owner_key and st.context.cookies.get(VISITOR_COOKIE) != visitor:
+    # The ID is always a UUID made or checked above, so it is safe to place in the script.
+    st.html(
+        f"<script>document.cookie = '{VISITOR_COOKIE}={visitor}; path=/; max-age=31536000; SameSite=Lax'</script>",
+        unsafe_allow_javascript=True,
+    )

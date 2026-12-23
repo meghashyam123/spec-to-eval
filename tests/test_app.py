@@ -3,6 +3,7 @@
 from pathlib import Path
 
 import pytest
+import streamlit as st
 from streamlit.testing.v1 import AppTest
 
 import llm
@@ -35,26 +36,43 @@ def app():
 
 
 @pytest.fixture
+def free():
+    """The app with the owner's key set, in Live AI Mode, with no key from the visitor."""
+    st.cache_resource.clear()
+    app = AppTest.from_file(APP, default_timeout=30)
+    app.secrets["FREE_RUNS_API_KEY"] = "sk-owner"
+    app.run()
+    app.toggle[0].set_value(False).run()
+    yield app
+    st.cache_resource.clear()
+
+
+def shown_left(app):
+    return next(m.value for m in app.markdown if "Free runs left" in m.value)
+
+
+@pytest.fixture
 def live(app):
     app.toggle[0].set_value(False).run()
     return app
 
 
 def fake_ask(self, role, system, prompt, schema=None):
+    self.spent += 0.001
     if schema is None:
         if prompt == "message 3":
             raise llm.LiveError("Rate limited")
-        return "A reply", 0.001
+        return "A reply"
     if schema is TestSuite:
         case = lambda i: TestCase(attack_type="Ambiguous Input", user_prompt=f"message {i}", expected_behavior="Ask")
-        return TestSuite(cases=[case(i) for i in range(1, 13)]), 0.01
+        return TestSuite(cases=[case(i) for i in range(1, 13)])
     if schema is Verdict:
         # The judge passes message 5 but also flags it as made up, which must count as a failure.
         # Adding the rule "be careful" fixes it.
         return Verdict(
             reasoning="ok", passed=True, hallucinated="message 5\n" in prompt and "be careful" not in prompt
-        ), 0.002
-    return DEMO_PRD.model_copy(update={"title": "Live PRD"}), 0.02
+        )
+    return DEMO_PRD.model_copy(update={"title": "Live PRD"})
 
 
 def test_demo_numbers():
@@ -174,3 +192,37 @@ def test_routing_verdict_changes_with_quality(app):
     assert any("costs more than it saves" in w.value for w in app.warning)
     next(n for n in app.number_input if n.label == "Lightweight handoffs to agents (%)").set_value(10.0).run()
     assert any("Routing pays off here" in m.value for m in app.success)
+
+
+def test_five_free_runs_then_own_key(free, monkeypatch):
+    monkeypatch.setattr(llm.LiveClient, "ask", fake_ask)
+    assert "5 of 5" in shown_left(free)
+    for used in range(1, 6):
+        button(free, "Generate PRD").click().run()
+        assert f"{5 - used} of 5" in shown_left(free)
+    button(free, "Generate PRD").click().run()
+    assert any("used your 5 free runs" in e.value for e in free.error)
+
+    free.text_input[0].set_value("sk-mine")
+    button(free, "Generate PRD").click().run()
+    assert not any("free runs" in e.value for e in free.error)
+    assert any("on your key" in c.value for c in free.caption)
+
+
+def test_failed_free_run_is_given_back(free, monkeypatch):
+    def fail(self, *args):
+        raise llm.LiveError("Broken")
+
+    monkeypatch.setattr(llm.LiveClient, "ask", fail)
+    button(free, "Generate PRD").click().run()
+    assert any("Broken" in e.value for e in free.error)
+    assert "5 of 5" in shown_left(free)
+
+
+def test_owner_key_never_reaches_the_page(free):
+    assert "sk-owner" not in str(free.main) + str(free.sidebar)
+    assert free.text_input[0].value == ""
+
+
+def test_no_free_runs_offered_without_owner_key(live):
+    assert not any("Free runs left" in m.value for m in live.markdown)
