@@ -2,6 +2,8 @@
 
 A web app that helps product managers turn a rough AI feature idea into a PRD, an adversarial test run and a cost forecast.
 
+**[Try the live app](https://spec-to-eval-pm.streamlit.app/)**. No account or API key needed.
+
 ![The test results tab](docs/eval.jpg)
 
 ## The problem
