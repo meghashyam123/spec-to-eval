@@ -3,8 +3,9 @@
 import uuid
 from contextlib import contextmanager
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import altair as alt
 import pandas as pd
@@ -12,7 +13,7 @@ import streamlit as st
 
 import economics as econ
 import llm
-from allowance import FREE_RUNS, Allowance, NoFreeRuns
+from allowance import FREE_RUNS, Allowance, NoFreeRuns, allowed_in
 from decision import launch_checks
 from demo_data import DEMO_EVAL, DEMO_IDEA, DEMO_INDUSTRY, DEMO_PRD, DEMO_RETEST, DEMO_RULES
 from models import summarize
@@ -64,9 +65,9 @@ def get_allowance() -> Allowance:
 
 
 def free_runs_key() -> str:
-    """The owner's API key from Streamlit's private settings, or nothing if it isn't set."""
+    """The owner's Gemini key from Streamlit's private settings, or nothing if it isn't set."""
     try:
-        return st.secrets.get("FREE_RUNS_API_KEY", "").strip()
+        return st.secrets.get("GEMINI_API_KEY", "").strip()
     except FileNotFoundError:
         return ""
 
@@ -81,7 +82,8 @@ def visitor_id() -> str:
     return state.visitor
 
 
-allowance, owner_key, visitor = get_allowance(), free_runs_key(), visitor_id()
+allowance, visitor = get_allowance(), visitor_id()
+owner_key = free_runs_key() if allowed_in(st.context.timezone) else ""
 
 
 # ---------- Sidebar ----------
@@ -94,7 +96,7 @@ with st.sidebar:
         help="On: pre-written sample results, no key needed. Off: real AI calls using your own key.",
     )
     api_key = ""
-    quota_area = None
+    quota_area, agreed = None, False
     if demo:
         offer = f" You get {FREE_RUNS} free runs, no API key needed." if owner_key else ""
         st.caption(f"Showing a pre-written sample. Turn this off to test your own idea.{offer}")
@@ -102,9 +104,14 @@ with st.sidebar:
         st.markdown("**Live AI Mode is on**")
         if owner_key:
             quota_area = st.empty()  # filled in last, so it counts the run that just finished
+            agreed = st.checkbox("I'm 18 or older, and I'm not in the EEA, Switzerland or the UK")
+            st.caption(
+                "Free runs use Google's free Gemini service, which has these limits. Google may use what you "
+                "type to improve its products, and people may read it. Don't enter personal or confidential details."
+            )
         api_key = st.text_input("OpenAI or Anthropic API Key", type="password", placeholder="sk-...").strip()
         st.caption(
-            ("Optional. With your own key, runs are unlimited and a stronger model writes and judges. " if owner_key else "")
+            ("Optional. With your own key, this app sets no limit, and a stronger model writes and judges. " if owner_key else "")
             + "Your key stays in memory for this visit only and is never saved. It is sent only to "
             "the provider it belongs to. This app charges nothing, but your provider bills you for usage."
         )
@@ -146,20 +153,27 @@ def live_run():
     if api_key or not owner_key:
         yield llm.LiveClient(api_key)
         return
-    client = llm.LiveClient(owner_key, free=True, visitor=visitor)
+    if not agreed:
+        raise llm.LiveError("To use a free run, tick the box in the sidebar first. Or paste your own API key.")
+    client = llm.FreeClient(owner_key, allowance.wait_turn)
     try:
-        allowance.start(visitor, datetime.now(timezone.utc).date())
+        # Google's daily limits reset at midnight Pacific time.
+        allowance.start(visitor, datetime.now(ZoneInfo("America/Los_Angeles")).date())
     except NoFreeRuns as error:
         raise llm.LiveError(str(error)) from None
+    failed = False
     try:
         yield client
+    except llm.LiveError:
+        failed = True
+        raise
     finally:
-        allowance.finish(visitor, client.spent)
+        allowance.finish(visitor, client.requests, failed)
 
 
 def run_note(client) -> str:
     if client.free:
-        return "This was a free run. A lightweight model did every job, including the judging."
+        return "This was a free run. One lightweight model did every job, including the judging."
     return f"This run cost about ${client.spent:.3f} on your key."
 
 
@@ -347,7 +361,7 @@ def set_demo_fixed(fixed):
 def run_with_progress(client, spec, cases):
     bar = st.progress(0.0, "Running tests")
     rows = llm.run_tests(
-        client, spec, cases, lambda done, total: bar.progress(done / total, f"Tested and judged {done} of {total}")
+        client, spec, cases, lambda done, total: bar.progress(done / total, f"Finished {done} of {total} tests")
     )
     bar.empty()
     return rows
@@ -690,7 +704,7 @@ if quota_area:
             st.caption("Using your own key, so free runs aren't used.")
         else:
             st.markdown(f"**Free runs left: {allowance.left(visitor)} of {FREE_RUNS}**")
-            st.caption("Each PRD, eval or retest uses one. A cookie keeps count.")
+            st.caption("Each PRD, eval or retest uses one. A cookie keeps count. An eval can take a minute or two.")
 
 if owner_key and st.context.cookies.get(VISITOR_COOKIE) != visitor:
     # The ID is always a UUID made or checked above, so it is safe to place in the script.

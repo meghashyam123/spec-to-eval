@@ -4,7 +4,7 @@ A PRD, a test run and a cost forecast each answer part of one question: should w
 
 ### Key decisions
 
-- **Demo first.** Anyone can try the full flow without an account or a key. To test your own idea, you bring your own key, and it's never saved.
+- **Demo first.** Anyone can try the full flow without an account or a key. To test your own idea, you can use a few free runs where they're available, or bring your own key, which is never saved.
 - **A strict launch bar.** The sample PRD asks for a 95% pass rate. With ten tests, one failure is enough to stop a launch.
 - **Retest with the same tests.** After a fix, the same ten messages run again, so the before and after are a fair comparison.
 - **Count the full cost.** A cheaper model can cost more overall once handoffs to people and wrong answers are included. The headline number is cost per resolved request, compared with a human agent.

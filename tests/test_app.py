@@ -1,5 +1,6 @@
 """Drives the real app, with a stand-in for the AI provider."""
 
+import re
 from pathlib import Path
 
 import pytest
@@ -9,7 +10,7 @@ from streamlit.testing.v1 import AppTest
 import llm
 from decision import launch_checks
 from demo_data import DEMO_EVAL, DEMO_PRD, DEMO_RETEST
-from models import TestCase, TestSuite, Verdict, summarize
+from models import TestCase, TestSuite, Verdict, VerdictList, summarize
 
 APP = str(Path(__file__).parent.parent / "app.py")
 RUN_EVAL = "Generate 10 Adversarial Test Cases & Run Eval"
@@ -36,13 +37,15 @@ def app():
 
 
 @pytest.fixture
-def free():
+def free(monkeypatch):
     """The app with the owner's key set, in Live AI Mode, with no key from the visitor."""
     st.cache_resource.clear()
+    monkeypatch.setattr(type(st.context), "timezone", "America/Chicago")
     app = AppTest.from_file(APP, default_timeout=30)
-    app.secrets["FREE_RUNS_API_KEY"] = "sk-owner"
+    app.secrets["GEMINI_API_KEY"] = "owner-key"
     app.run()
     app.toggle[0].set_value(False).run()
+    app.checkbox[0].check().run()
     yield app
     st.cache_resource.clear()
 
@@ -58,7 +61,11 @@ def live(app):
 
 
 def fake_ask(self, role, system, prompt, schema=None):
-    self.spent += 0.001
+    if self.free:
+        self.requests += 1
+    if schema is VerdictList:
+        ids = re.findall(r'<test id="(T-\d+)">', prompt)
+        return VerdictList(verdicts=[dict(test_id=i, reasoning="ok", passed=True, hallucinated=False) for i in ids[:-1]])
     if schema is None:
         if prompt == "message 3":
             raise llm.LiveError("Rate limited")
@@ -195,6 +202,7 @@ def test_routing_verdict_changes_with_quality(app):
 
 
 def test_five_free_runs_then_own_key(free, monkeypatch):
+    monkeypatch.setattr(llm.FreeClient, "ask", fake_ask)
     monkeypatch.setattr(llm.LiveClient, "ask", fake_ask)
     assert "5 of 5" in shown_left(free)
     for used in range(1, 6):
@@ -213,16 +221,46 @@ def test_failed_free_run_is_given_back(free, monkeypatch):
     def fail(self, *args):
         raise llm.LiveError("Broken")
 
-    monkeypatch.setattr(llm.LiveClient, "ask", fail)
+    monkeypatch.setattr(llm.FreeClient, "ask", fail)
     button(free, "Generate PRD").click().run()
     assert any("Broken" in e.value for e in free.error)
     assert "5 of 5" in shown_left(free)
 
 
 def test_owner_key_never_reaches_the_page(free):
-    assert "sk-owner" not in str(free.main) + str(free.sidebar)
+    assert "owner-key" not in str(free.main) + str(free.sidebar)
     assert free.text_input[0].value == ""
 
 
 def test_no_free_runs_offered_without_owner_key(live):
     assert not any("Free runs left" in m.value for m in live.markdown)
+
+
+def test_free_eval_judges_all_replies_in_one_request(free, monkeypatch):
+    monkeypatch.setattr(llm.FreeClient, "ask", fake_ask)
+    button(free, RUN_EVAL).click().run()
+    assert not free.exception
+    rows = free.session_state.live_eval["rows"]
+    assert [r.test_id for r in rows] == [f"T-{i:02d}" for i in range(1, 11)]
+    # Message 3 fails to get a reply, and the stand-in judge skips the last test.
+    assert [r.test_id for r in rows if r.score == "Error"] == ["T-03", "T-10"]
+    assert "4 of 5" in shown_left(free)
+
+
+def test_free_run_needs_the_box_ticked(free):
+    free.checkbox[0].uncheck()
+    button(free, "Generate PRD").click().run()
+    assert any("tick the box" in e.value for e in free.error)
+    assert "5 of 5" in shown_left(free)
+
+
+@pytest.mark.parametrize("zone", ["Europe/London", "Europe/Paris", None])
+def test_free_runs_are_off_where_google_does_not_allow_them(monkeypatch, zone):
+    monkeypatch.setattr(type(st.context), "timezone", zone)
+    app = AppTest.from_file(APP, default_timeout=30)
+    app.secrets["GEMINI_API_KEY"] = "owner-key"
+    app.run()
+    app.toggle[0].set_value(False).run()
+    assert not app.checkbox and not any("Free runs left" in m.value for m in app.markdown)
+    button(app, "Generate PRD").click().run()
+    assert "needs an API key" in app.error[0].value

@@ -20,7 +20,10 @@ The app opens in **Free Demo Mode** with a pre-written example, an AI refund ass
 
 The **launch decision** at the top updates as you go. The example starts as a no-go. Apply the fixes in tab 2 to see it change.
 
-To test your own idea, turn off Demo Mode. If the app's owner has turned on free runs, you get five without a key. Each PRD, eval or retest uses one. You can also paste your own OpenAI or Anthropic API key, which is held in memory for your visit and never saved. Your provider bills you, and the app shows the approximate cost of each run.
+To test your own idea, turn off Demo Mode. You have two options:
+
+- **Free runs.** Where they're turned on, you get five without a key. Each PRD, eval or retest uses one. They run on Google's free Gemini service, which may use what you type to improve its products. Google's terms rule out free runs in the EEA, Switzerland and the UK, and for anyone under 18.
+- **Your own key.** Paste an OpenAI or Anthropic API key. It's held in memory for your visit and never saved. Your provider bills you, and the app shows the approximate cost of each run.
 
 ## How the live eval works
 
@@ -33,18 +36,19 @@ To test your own idea, turn off Demo Mode. If the app's owner has turned on free
 |---|---|---|
 | OpenAI | `gpt-6.2-sol` | `gpt-6-luna` |
 | Anthropic | `claude-sonnet-5-6` | `claude-haiku-5-5` |
+| Free runs (Google) | `gemini-3.5-flash-lite` | `gemini-3.5-flash-lite` |
 
-Free runs use the lightweight model for both jobs, so their judging is less reliable. To change models, edit the table at the top of `llm.py`.
+In a free run, one model does both jobs and judges all ten replies in a single request, so its scoring is less reliable. To change models, edit the names at the top of `llm.py`.
 
 ## Turning on free runs
 
-In Streamlit, open your app's settings, select **Secrets** and add this line with a key from a prepaid account:
+Create a Gemini API key in [Google AI Studio](https://aistudio.google.com/apikey), in a project with no billing attached. In Streamlit, open your app's settings, select **Secrets** and add:
 
 ```
-FREE_RUNS_API_KEY = "your key"
+GEMINI_API_KEY = "your key"
 ```
 
-Never put the key in this repository. The limits are at the top of `allowance.py`: five runs per visitor and $0.50 a day across everyone. Both counts are held in memory and start again if the app restarts, so also set a hard spend limit on the API account.
+Never put the key in this repository. With no billing attached, Google stops requests at its free limit instead of charging. The app's own limits are at the top of `allowance.py`.
 
 ## Limits
 

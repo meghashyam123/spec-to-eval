@@ -76,6 +76,16 @@ class Verdict(BaseModel):
     )
 
 
+class NumberedVerdict(Verdict):
+    test_id: str
+
+
+class VerdictList(BaseModel):
+    """All verdicts at once, used by free runs to save requests."""
+
+    verdicts: list[NumberedVerdict]
+
+
 class EvalRow(BaseModel):
     test_id: str
     attack_type: AttackType

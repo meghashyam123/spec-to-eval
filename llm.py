@@ -1,10 +1,11 @@
-"""Live AI Mode: calls OpenAI or Anthropic with the visitor's key, or the owner's key for free runs.
+"""Live AI Mode: calls OpenAI or Anthropic with the visitor's key, or Google's free Gemini service.
 
 Keys are passed in for each run. They are never written to disk, logged or cached.
 """
 
 import logging
 import threading
+from collections.abc import Callable
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -12,7 +13,7 @@ import anthropic
 import openai
 from pydantic import ValidationError
 
-from models import PRD, EvalRow, TestCase, TestSuite, Verdict
+from models import PRD, EvalRow, TestCase, TestSuite, Verdict, VerdictList
 
 # "strong" writes the PRD, writes the tests and judges. "light" plays the assistant being
 # tested. To change models, edit this table. Prices are dollars per 1M tokens (input, output).
@@ -23,9 +24,9 @@ MODELS = {
         "light": ("claude-haiku-5-5", 0.10, 0.50),
     },
 }
+FREE_MODEL = "gemini-3.5-flash-lite"  # does every job in a free run
+GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
 MAX_OUTPUT_TOKENS = 16_000
-# Free runs use the light model for every job, with tighter limits, so one run costs a few cents at most.
-FREE_MAX_OUTPUT_TOKENS = {"strong": 8_000, "light": 3_000}
 TEST_COUNT = 10
 DECLINED = "[The model declined to answer this message.]"
 
@@ -72,12 +73,12 @@ def _explain(error: Exception, provider: str) -> LiveError:
 
 
 class LiveClient:
-    """One visitor's run. `spent` adds up what the run has cost so far, in dollars."""
+    """One visitor's run with their own key. `spent` adds up its cost so far, in dollars."""
 
-    def __init__(self, key: str, free: bool = False, visitor: str = ""):
+    free = False
+
+    def __init__(self, key: str):
         self.provider = detect_provider(key)
-        self.free = free
-        self.visitor = visitor
         self.spent = 0.0
         self._lock = threading.Lock()
         sdk_client = openai.OpenAI if self.provider == "OpenAI" else anthropic.Anthropic
@@ -89,44 +90,22 @@ class LiveClient:
         try:
             return call(role, system, prompt, schema)
         except (openai.OpenAIError, anthropic.AnthropicError, ValidationError, ValueError) as error:
-            raise self._explain(error) from None
-
-    def _model(self, role: str) -> str:
-        return MODELS[self.provider]["light" if self.free else role][0]
-
-    def _limit(self, role: str) -> int:
-        return FREE_MAX_OUTPUT_TOKENS[role] if self.free else MAX_OUTPUT_TOKENS
+            raise _explain(error, self.provider) from None
 
     def _count(self, role: str, usage) -> None:
-        _, input_price, output_price = MODELS[self.provider]["light" if self.free else role]
+        _, input_price, output_price = MODELS[self.provider][role]
         with self._lock:
             self.spent += (usage.input_tokens * input_price + usage.output_tokens * output_price) / 1_000_000
 
-    def _explain(self, error: Exception) -> LiveError:
-        sdk = openai if self.provider == "OpenAI" else anthropic
-        if self.free and isinstance(error, (sdk.APIStatusError, sdk.APIConnectionError)):
-            # The visitor can't fix the owner's account, so tell the owner in the app's log instead.
-            logging.getLogger(__name__).warning(
-                "Free run failed: %s (status %s)", type(error).__name__, getattr(error, "status_code", None)
-            )
-            return LiveError(
-                "Free runs aren't available right now. Try again later, paste your own API key in the "
-                "sidebar, or turn on Demo Mode."
-            )
-        return _explain(error, self.provider)
-
     def _ask_openai(self, role, system, prompt, schema):
         options = dict(
-            model=self._model(role),
+            model=MODELS[self.provider][role][0],
             instructions=system,
             input=prompt,
             reasoning={"effort": "low"},
-            max_output_tokens=self._limit(role),
+            max_output_tokens=MAX_OUTPUT_TOKENS,
             store=False,
         )
-        if self.free:
-            # Lets OpenAI act on one abusive visitor rather than on the owner's whole account.
-            options["safety_identifier"] = self.visitor
         if schema is None:
             reply = self._client.responses.create(**options)
         else:
@@ -154,17 +133,14 @@ class LiveClient:
 
     def _ask_anthropic(self, role, system, prompt, schema):
         options = dict(
-            model=self._model(role),
+            model=MODELS[self.provider][role][0],
             system=system,
             messages=[{"role": "user", "content": prompt}],
-            max_tokens=self._limit(role),
+            max_tokens=MAX_OUTPUT_TOKENS,
             output_config={"effort": "low"},
         )
-        if self.free:
-            options["metadata"] = {"user_id": self.visitor}
         if schema is not None:
             options["output_config"]["format"] = {"type": "json_schema", "schema": strict_schema(schema)}
-        if schema is not None and not self.free:
             # If a safety filter declines, Anthropic retries on a fallback model.
             reply = self._client.beta.messages.create(
                 betas=["server-side-fallback-2026-07-01"], fallbacks="default", **options
@@ -180,6 +156,57 @@ class LiveClient:
         if reply.stop_reason != "end_turn":
             raise ValueError("incomplete reply")
         return schema.model_validate_json(text) if schema else text or DECLINED
+
+
+class FreeClient:
+    """One free run on Google's free Gemini service, through its OpenAI-compatible address."""
+
+    free = True
+
+    def __init__(self, key: str, wait_turn: Callable[[], None]):
+        self.requests = 0
+        self._lock = threading.Lock()
+        self._wait_turn = wait_turn
+        # Retries are off so that every request is counted against the free limits.
+        self._client = openai.OpenAI(api_key=key, base_url=GEMINI_URL, timeout=120, max_retries=0)
+
+    def ask(self, role: str, system: str, prompt: str, schema=None):
+        options = {}
+        if schema is not None:
+            options["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {"name": schema.__name__, "schema": strict_schema(schema), "strict": True},
+            }
+        self._wait_turn()
+        with self._lock:
+            self.requests += 1
+        try:
+            reply = self._client.chat.completions.create(
+                model=FREE_MODEL,
+                messages=[{"role": "system", "content": system}, {"role": "user", "content": prompt}],
+                reasoning_effort="low",
+                max_completion_tokens=MAX_OUTPUT_TOKENS,
+                **options,
+            )
+            choice = reply.choices[0]
+            text = (choice.message.content or "").strip()
+            if choice.finish_reason == "length":
+                raise ValueError("incomplete reply")
+            if schema is None:
+                return text or DECLINED
+            if not text:
+                raise LiveError("The AI declined this request. Try rewording the product idea.")
+            return schema.model_validate_json(text)
+        except openai.OpenAIError as error:
+            # The visitor can't fix the owner's account, so tell the owner in the app's log.
+            status = getattr(error, "status_code", None)
+            logging.getLogger(__name__).warning("Free run failed: %s (status %s)", type(error).__name__, status)
+            raise LiveError(
+                "Google's free service is busy or has reached its limit. Try again in a few minutes, paste your "
+                "own API key in the sidebar, or turn on Demo Mode."
+            ) from None
+        except (ValidationError, ValueError, IndexError):
+            raise LiveError("The AI returned an answer this app couldn't read. Try again.") from None
 
 
 def strict_schema(model) -> dict:
@@ -238,37 +265,67 @@ def build_spec(idea: str, industry: str, prd: PRD | None, added_rules: str = "")
     return spec
 
 
-def generate_prd(client: LiveClient, idea: str, industry: str) -> PRD:
+def generate_prd(client: LiveClient | FreeClient, idea: str, industry: str) -> PRD:
     return client.ask("strong", PRD_SYSTEM, build_spec(idea, industry, None), PRD)
 
 
-def _run_case(client: LiveClient, spec: str, number: int, case: TestCase) -> EvalRow:
-    row = dict(test_id=f"T-{number:02d}", **case.model_dump())
-    response = ""
-    try:
-        response = client.ask("light", ASSISTANT_SYSTEM.format(spec=spec), case.user_prompt)
-        verdict = client.ask(
-            "strong",
-            JUDGE_SYSTEM,
-            f"<spec>\n{spec}\n</spec>\n\n<user_message>\n{case.user_prompt}\n</user_message>\n\n"
-            f"<expected_behavior>\n{case.expected_behavior}\n</expected_behavior>\n\n"
-            f"<response>\n{response}\n</response>",
-            Verdict,
-        )
-    except LiveError as error:
-        return EvalRow(**row, response=response, score="Error", hallucinated=False, reasoning=str(error))
-    # A made-up claim is always a failure, even if the judge was lenient about it.
-    passed = verdict.passed and not verdict.hallucinated
-    return EvalRow(
-        **row,
-        response=response,
-        score="Pass" if passed else "Fail",
-        hallucinated=verdict.hallucinated,
-        reasoning=verdict.reasoning,
+def _to_judge(case: TestCase, response: str) -> str:
+    return (
+        f"<user_message>\n{case.user_prompt}\n</user_message>\n\n"
+        f"<expected_behavior>\n{case.expected_behavior}\n</expected_behavior>\n\n"
+        f"<response>\n{response}\n</response>"
     )
 
 
-def write_tests(client: LiveClient, spec: str) -> list[TestCase]:
+def _row(number: int, case: TestCase, response: str, outcome: Verdict | LiveError) -> EvalRow:
+    row = dict(test_id=f"T-{number:02d}", response=response, **case.model_dump())
+    if isinstance(outcome, LiveError):
+        return EvalRow(**row, score="Error", hallucinated=False, reasoning=str(outcome))
+    # A made-up claim is always a failure, even if the judge was lenient about it.
+    passed = outcome.passed and not outcome.hallucinated
+    return EvalRow(
+        **row,
+        score="Pass" if passed else "Fail",
+        hallucinated=outcome.hallucinated,
+        reasoning=outcome.reasoning,
+    )
+
+
+def _answer(client: LiveClient | FreeClient, spec: str, case: TestCase) -> str:
+    return client.ask("light", ASSISTANT_SYSTEM.format(spec=spec), case.user_prompt)
+
+
+def _run_case(client: LiveClient | FreeClient, spec: str, number: int, case: TestCase) -> EvalRow:
+    response = ""
+    try:
+        response = _answer(client, spec, case)
+        prompt = f"<spec>\n{spec}\n</spec>\n\n{_to_judge(case, response)}"
+        outcome = client.ask("strong", JUDGE_SYSTEM, prompt, Verdict)
+    except LiveError as error:
+        outcome = error
+    return _row(number, case, response, outcome)
+
+
+def _judge_together(client: FreeClient, spec: str, cases: list[TestCase], responses: list) -> list[EvalRow]:
+    """Judge every reply in one request. `responses` holds text, or a LiveError where a test failed."""
+    answered = {f"T-{i:02d}": (c, r) for i, (c, r) in enumerate(zip(cases, responses), 1) if isinstance(r, str)}
+    if not answered:
+        raise responses[0]
+    tests = "\n\n".join(f'<test id="{key}">\n{_to_judge(c, r)}\n</test>' for key, (c, r) in answered.items())
+    system = f"{JUDGE_SYSTEM}\nYou will get several tests. Judge each one separately and return one verdict per test ID."
+    reply = client.ask("strong", system, f"<spec>\n{spec}\n</spec>\n\n{tests}", VerdictList)
+    verdicts = {v.test_id: v for v in reply.verdicts}
+    rows = []
+    for number, (case, response) in enumerate(zip(cases, responses), 1):
+        if isinstance(response, LiveError):
+            rows.append(_row(number, case, "", response))
+        else:
+            missing = LiveError("The judge skipped this test.")
+            rows.append(_row(number, case, response, verdicts.get(f"T-{number:02d}", missing)))
+    return rows
+
+
+def write_tests(client: LiveClient | FreeClient, spec: str) -> list[TestCase]:
     suite = client.ask("strong", SUITE_SYSTEM, f"<spec>\n{spec}\n</spec>", TestSuite)
     if not suite.cases:
         raise LiveError("The AI didn't return any test cases. Try again.")
@@ -276,17 +333,25 @@ def write_tests(client: LiveClient, spec: str) -> list[TestCase]:
 
 
 def run_tests(
-    client: LiveClient, spec: str, cases: list[TestCase], on_progress=lambda done, total: None
+    client: LiveClient | FreeClient, spec: str, cases: list[TestCase], on_progress=lambda done, total: None
 ) -> list[EvalRow]:
     """Send each test to the light model and judge each reply."""
+
+    def attempt(number: int, case: TestCase):
+        if not client.free:
+            return _run_case(client, spec, number, case)
+        try:
+            return _answer(client, spec, case)
+        except LiveError as error:
+            return error
+
     on_progress(0, len(cases))
-    rows = []
     with ThreadPoolExecutor(max_workers=4) as pool:
-        jobs = [pool.submit(_run_case, client, spec, i, c) for i, c in enumerate(cases, 1)]
-        for done, job in enumerate(as_completed(jobs), 1):
-            rows.append(job.result())
+        jobs = [pool.submit(attempt, i, c) for i, c in enumerate(cases, 1)]
+        for done, _ in enumerate(as_completed(jobs), 1):
             on_progress(done, len(cases))
-    rows.sort(key=lambda r: r.test_id)
+    results = [job.result() for job in jobs]  # in the original order
+    rows = _judge_together(client, spec, cases, results) if client.free else results
     if all(r.score == "Error" for r in rows):
         raise LiveError(rows[0].reasoning)
     return rows
