@@ -106,13 +106,14 @@ with st.sidebar:
         st.caption(
             ("Optional. With your own key, runs are unlimited and a stronger model writes and judges. " if owner_key else "")
             + "Your key stays in memory for this visit only and is never saved. It is sent only to "
-            "the provider it belongs to, which bills you for usage."
+            "the provider it belongs to. This app charges nothing, but your provider bills you for usage."
         )
         st.caption("Your idea is sent to an AI provider, so leave out confidential details.")
     st.button("Load Fintech Refund Assistant Example", on_click=load_example, width="stretch")
 
 st.title("Spec-to-Eval")
 st.markdown("Turn a rough AI feature idea into a PRD, an adversarial test run, a cost forecast, and a launch decision.")
+st.caption("This app is free to use.")
 
 decision_area = st.container()  # filled in last, once every tab has its numbers
 
