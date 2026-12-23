@@ -8,14 +8,16 @@ Z95 = 1.6448536269514722  # 95th percentile of the standard normal distribution
 
 @dataclass(frozen=True)
 class Model:
-    """Price in dollars per 1M tokens, and response time in seconds."""
+    """Price in dollars per 1M tokens, response time in seconds, quality as shares from 0 to 1."""
 
     input_price: float
     output_price: float
     p50: float
     p95: float
+    handoff_rate: float  # requests passed on to a human agent
+    wrong_rate: float  # requests answered incorrectly
 
-    def cost_per_query(self, input_tokens: int, output_tokens: int) -> float:
+    def api_cost(self, input_tokens: int, output_tokens: int) -> float:
         return (input_tokens * self.input_price + output_tokens * self.output_price) / 1_000_000
 
     def share_slower_than(self, seconds: float) -> float:
@@ -26,22 +28,64 @@ class Model:
 
 
 # List prices checked December 2026: GPT-6.3 Astra (frontier) and GPT-6 Luna (lightweight).
-# Response times are illustrative planning assumptions, not benchmarks.
-FRONTIER = Model(input_price=8.00, output_price=40.00, p50=4.0, p95=9.0)
-LIGHTWEIGHT = Model(input_price=0.10, output_price=0.50, p50=1.0, p95=2.2)
+# Response times, handoff rates and wrong-answer rates are illustrative, not measured.
+FRONTIER = Model(8.00, 40.00, p50=4.0, p95=9.0, handoff_rate=0.25, wrong_rate=0.01)
+LIGHTWEIGHT = Model(0.10, 0.50, p50=1.0, p95=2.2, handoff_rate=0.30, wrong_rate=0.03)
 
 
-def monthly_cost(users, queries_per_user, light_share, frontier, light, input_tokens, output_tokens):
-    """Monthly API cost in dollars when `light_share` (0 to 1) goes to the lightweight model."""
-    blended = light_share * light.cost_per_query(input_tokens, output_tokens) + (
-        1 - light_share
-    ) * frontier.cost_per_query(input_tokens, output_tokens)
-    return users * queries_per_user * blended
+@dataclass(frozen=True)
+class Workload:
+    replies_per_request: int
+    input_tokens: int  # per reply
+    output_tokens: int  # per reply
+    agent_cost: float  # dollars for a human agent to handle one request
+    wrong_cost: float  # dollars lost for each wrong answer
 
 
-def gross_margin(revenue: float, cost: float) -> float:
-    """Gross margin in percent, counting AI API spend as the only cost."""
-    return (revenue - cost) / revenue * 100
+@dataclass(frozen=True)
+class RequestCost:
+    """Average dollars per incoming request, and the share that ends up resolved correctly."""
+
+    api: float
+    handoffs: float
+    wrong_answers: float
+    resolved_share: float
+
+    @property
+    def total(self) -> float:
+        return self.api + self.handoffs + self.wrong_answers
+
+    @property
+    def per_resolved(self) -> float:
+        return self.total / self.resolved_share
+
+
+def request_cost(light_share: float, frontier: Model, light: Model, work: Workload) -> RequestCost:
+    """Full cost of a request when `light_share` (0 to 1) goes to the lightweight model.
+
+    A handoff still gets resolved, by an agent. A wrong answer does not count as resolved.
+    """
+
+    def blend(value):
+        return light_share * value(light) + (1 - light_share) * value(frontier)
+
+    wrong = blend(lambda m: m.wrong_rate)
+    return RequestCost(
+        api=work.replies_per_request * blend(lambda m: m.api_cost(work.input_tokens, work.output_tokens)),
+        handoffs=blend(lambda m: m.handoff_rate) * work.agent_cost,
+        wrong_answers=wrong * work.wrong_cost,
+        resolved_share=1 - wrong,
+    )
+
+
+def break_even_handoff(frontier: Model, light: Model, work: Workload) -> float:
+    """Handoff rate at which the lightweight model costs the same per resolved request.
+
+    Below it, routing saves money. A negative result means routing can't pay off at any rate.
+    """
+    target = request_cost(0, frontier, light, work).per_resolved
+    current = request_cost(1, frontier, light, work)
+    return (target * current.resolved_share - current.api - current.wrong_answers) / work.agent_cost
 
 
 def blended_p95(light_share: float, frontier: Model, light: Model) -> float:

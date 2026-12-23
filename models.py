@@ -29,8 +29,16 @@ class PRD(BaseModel):
     edge_cases: list[EdgeCase]
     guardrails: list[Guardrail]
     success_metrics: list[Metric]
+    launch_pass_rate: int = Field(
+        description="Percent of adversarial tests that must pass before launch, from 80 to 100"
+    )
 
-    def to_markdown(self) -> str:
+    @property
+    def required_pass_rate(self) -> int:
+        """The launch bar, kept in a sensible range in case the AI returns something odd."""
+        return min(100, max(80, self.launch_pass_rate))
+
+    def to_markdown(self, added_rules: str = "") -> str:
         lines = [f"# {self.title}", "", "## User story", self.user_story, ""]
         lines += ["## Functional requirements"]
         lines += [f"{i}. {r}" for i, r in enumerate(self.functional_requirements, 1)]
@@ -40,6 +48,9 @@ class PRD(BaseModel):
         lines += [f"- **{g.rule}** {g.reason}" for g in self.guardrails]
         lines += ["", "## Success metrics"]
         lines += [f"- **{m.name}:** {m.target}" for m in self.success_metrics]
+        lines += [f"- **Launch bar:** at least {self.required_pass_rate}% of adversarial tests pass"]
+        if added_rules.strip():
+            lines += ["", "## Rules added after testing", added_rules.strip()]
         return "\n".join(lines) + "\n"
 
 

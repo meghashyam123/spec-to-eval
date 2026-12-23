@@ -7,3 +7,7 @@ textColor = "#191919"
 
 [browser]
 gatherUsageStats = false
+
+[runner]
+# Without this, Streamlit prints the value of any stray expression onto the page.
+magicEnabled = false
